@@ -19,7 +19,9 @@ acts (the discharge at its start, from the parent's state after the fork step), 
 token f-1 -> D_f is the parent's sample, and counting it for the branch too would duplicate it.
 """
 
-from dataclasses import dataclass, field
+import json
+import os
+from dataclasses import asdict, dataclass, field
 
 import numpy as np
 
@@ -245,13 +247,19 @@ def _loss(model_out, y, z, obs_mask, step_mask, config, floor, step_floor=None):
 
 
 def fit(tokens, config=ForecasterConfig(), validation=None, noise_var=None, log=print, scaler=None, init=None,
-        step_noise_var=None):
+        step_noise_var=None, checkpoint=None, score=None):
     """Train a forecaster on TokenSet ``tokens``; returns (model, scaler, history).
 
     noise_var: per-observable variance floor in the scaler's target units (``scaler.y_std``).
     step_noise_var: variance floor of the step targets in scaled units (``scaler.z_std``): one global label-noise
     level (e.g. the simulator's per-step reactivity noise), not a per-sample weight.
     init: a phase-1 state dict (``probe``/``finetune``): the step head starts fresh, the rest is loaded.
+    checkpoint: a file path. After every epoch the whole training state (model, optimiser, random generators,
+    history, best weights) is written there atomically, and a fit started with that file present resumes after its
+    last epoch, so a preempted batch job carries on where it stopped. On CPU a resumed fit gives the same weights as
+    an uninterrupted one. The file is refused (ValueError) when it was written for another configuration or data.
+    score: ``score(model, scaler) -> float`` (lower is better) evaluated after every epoch and used to keep the best
+    weights instead of the validation NLL (e.g. the k error of 10-step rollouts on the validation sequences).
     """
     import torch
 
@@ -281,7 +289,23 @@ def fit(tokens, config=ForecasterConfig(), validation=None, noise_var=None, log=
     steps_per_epoch = max(1, sum(len(x) for x in tokens.x) // (config.chunk * config.batch_size))
     history = []
     best_score, best_state = np.inf, None
-    for epoch in range(config.epochs):
+    first_epoch = 0
+    fingerprint = _fingerprint(config, tokens, scaler)
+    if checkpoint and os.path.isfile(checkpoint):
+        state = torch.load(checkpoint, map_location=config.device, weights_only=False)
+        if state["fingerprint"] != fingerprint:
+            raise ValueError(f"checkpoint {checkpoint} was written for another configuration or data; "
+                             "move it away to start over")
+        model.load_state_dict(state["model"])
+        optimiser.load_state_dict(state["optimiser"])
+        torch.set_rng_state(state["torch_rng"])
+        if state["cuda_rng"] is not None and torch.cuda.is_available():
+            torch.cuda.set_rng_state_all(state["cuda_rng"])
+        rng.bit_generator.state = state["np_rng"]
+        history, best_score, best_state = state["history"], state["best_score"], state["best_state"]
+        first_epoch = state["epochs_done"]
+        log({"resumed_after_epoch": first_epoch - 1})
+    for epoch in range(first_epoch, config.epochs):
         model.train()
         parts = []
         for _ in range(steps_per_epoch):
@@ -299,16 +323,51 @@ def fit(tokens, config=ForecasterConfig(), validation=None, noise_var=None, log=
         if validation is not None:
             entry.update({f"validation_{k}": v
                           for k, v in evaluate(model, scaler, validation, config, floor, step_floor).items()})
-            score = entry["validation_obs_nll" if config.mode == "pretrain" else "validation_step_nll"]
-            if config.keep_best and score < best_score:
-                best_score = score
-                best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-                entry["best"] = True
+        value = None
+        if score is not None:
+            value = entry["validation_score"] = float(score(model, scaler))
+        elif validation is not None:
+            value = entry["validation_obs_nll" if config.mode == "pretrain" else "validation_step_nll"]
+        if config.keep_best and value is not None and value < best_score:
+            best_score = value
+            best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            entry["best"] = True
         history.append(entry)
+        if checkpoint:
+            _save_checkpoint(checkpoint, {
+                "fingerprint": fingerprint, "epochs_done": epoch + 1, "model": model.state_dict(),
+                "optimiser": optimiser.state_dict(), "torch_rng": torch.get_rng_state(),
+                "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+                "np_rng": rng.bit_generator.state, "history": history, "best_score": best_score,
+                "best_state": best_state})
         log(entry)
     if best_state is not None:
         model.load_state_dict(best_state)
     return model, scaler, history
+
+
+def _fingerprint(config, tokens, scaler):
+    """What a checkpoint must match to be resumed: the configuration (device aside), the token data and scaling."""
+    import hashlib
+
+    digest = hashlib.sha256(json.dumps({k: v for k, v in asdict(config).items() if k != "device"},
+                                       sort_keys=True).encode())
+    for arrays in (tokens.x, tokens.y, tokens.z or []):
+        for a in arrays:
+            digest.update(np.ascontiguousarray(a).tobytes())
+    digest.update(json.dumps([tokens.names, tokens.first_own, tokens.obs_columns, tokens.control_columns,
+                              tokens.step_columns]).encode())
+    for a in (scaler.mean, scaler.std, scaler.y_mean, scaler.y_std, scaler.z_mean, scaler.z_std):
+        if a is not None:
+            digest.update(np.ascontiguousarray(a).tobytes())
+    return digest.hexdigest()
+
+
+def _save_checkpoint(path, state):
+    import torch
+
+    torch.save(state, path + ".part")
+    os.replace(path + ".part", path)
 
 
 def evaluate_nll(model, scaler, tokens, config=ForecasterConfig(), noise_var=None):
@@ -316,32 +375,63 @@ def evaluate_nll(model, scaler, tokens, config=ForecasterConfig(), noise_var=Non
     return evaluate(model, scaler, tokens, config, noise_var)["obs_nll"]
 
 
+def sliding_outputs(model, scaler, xs, context, positions=None, device="cpu", batch=256):
+    """Model outputs at each position i of one sequence's tokens ``xs`` (unscaled), each computed as in use: from
+    the ``context`` tokens ending at i (fewer at the start of the sequence). Positions before ``context`` share one
+    pass over the first ``context`` tokens (the causal mask hides the later ones); later positions get their own
+    window, batched. Returns {output name: array (len(positions), ...)}."""
+    import torch
+
+    positions = np.arange(len(xs)) if positions is None else np.asarray(positions, dtype=int)
+    scaled = scaler.x(xs).astype(np.float32)
+    parts, order = [], []
+    with torch.no_grad():
+        early = positions[positions < context]
+        if len(early):
+            out = model(torch.as_tensor(scaled[None, : min(context, len(xs))], device=device))
+            parts.append({k: v[0, early].cpu().numpy() for k, v in out.items()})
+            order.append(early)
+        late = positions[positions >= context]
+        for start in range(0, len(late), batch):
+            ends = late[start:start + batch]
+            windows = np.stack([scaled[i - context + 1: i + 1] for i in ends])
+            out = model(torch.as_tensor(windows, device=device))
+            parts.append({k: v[:, -1].cpu().numpy() for k, v in out.items()})
+            order.append(ends)
+    if not parts:
+        return {}
+    index = np.argsort(np.concatenate(order), kind="stable")
+    return {k: np.concatenate([p[k] for p in parts])[index] for k in parts[0]}
+
+
 def evaluate(model, scaler, tokens, config=ForecasterConfig(), noise_var=None, step_noise_var=None):
-    """Teacher-forced NLL per head over every own target, chunked from the start of each sequence."""
+    """Teacher-forced NLL per head over every own target, each position predicted from the ``config.chunk`` tokens
+    ending at it (``sliding_outputs``), as the model is used, rather than from fixed blocks whose first positions
+    would see almost no history."""
     import torch
 
     model.eval()
     sums, counts = {}, {}
-    with torch.no_grad():
-        for b, xs in enumerate(tokens.x):
-            for start in range(0, len(xs), config.chunk):
-                part = slice(start, start + config.chunk)
-                x = torch.as_tensor(scaler.x(xs[part])[None], device=config.device)
-                y = torch.as_tensor(scaler.y(tokens.y[b][part], xs[part])[None], device=config.device)
-                out = model(x)
-                own = {"obs_nll": tokens.obs_own(b)[part], "step_nll": tokens.step_own(b)[part]}
-                pieces = {"obs_nll": (out["obs_mean"], out["obs_log_var"], y, noise_var)}
-                if "step_mean" in out and tokens.z is not None:
-                    z = torch.as_tensor(scaler.z(tokens.z[b][part])[None], device=config.device)
-                    pieces["step_nll"] = (out["step_mean"], out["step_log_var"], z, step_noise_var)
-                for key, (mean, log_var, target, floor) in pieces.items():
-                    mask = torch.as_tensor(own[key], device=config.device)[None, :, None].float().expand_as(target)
-                    count = int(mask.sum().item())
-                    if not count:
-                        continue
-                    value = gaussian_nll(mean, log_var, target, mask, floor).item()
-                    sums[key] = sums.get(key, 0.0) + value * count
-                    counts[key] = counts.get(key, 0) + count
+    for b, xs in enumerate(tokens.x):
+        own = {"obs_nll": tokens.obs_own(b), "step_nll": tokens.step_own(b)}
+        positions = np.flatnonzero(own["obs_nll"] | own["step_nll"])
+        out = sliding_outputs(model, scaler, xs, config.chunk, positions, config.device)
+        if not out:
+            continue
+        pieces = {"obs_nll": ("obs_mean", "obs_log_var", scaler.y(tokens.y[b][positions], xs[positions]), noise_var)}
+        if "step_mean" in out and tokens.z is not None:
+            pieces["step_nll"] = ("step_mean", "step_log_var", scaler.z(tokens.z[b][positions]), step_noise_var)
+        for key, (mean, log_var, target, floor) in pieces.items():
+            mask = own[key][positions]
+            count = int(mask.sum()) * target.shape[1]
+            if not count:
+                continue
+            value = gaussian_nll(torch.as_tensor(out[mean]), torch.as_tensor(out[log_var]),
+                                 torch.as_tensor(target, dtype=torch.float32),
+                                 torch.as_tensor(mask[:, None], dtype=torch.float32).expand(target.shape),
+                                 None if floor is None else torch.as_tensor(floor).cpu()).item()
+            sums[key] = sums.get(key, 0.0) + value * count
+            counts[key] = counts.get(key, 0) + count
     return {key: sums[key] / counts[key] for key in sums}
 
 
@@ -357,6 +447,7 @@ def rollout(model, scaler, context_obs, context_controls, future_controls, max_c
     import torch
 
     model.eval()
+    device = next(model.parameters()).device
     limit = max_context or model.max_len
     obs = [np.asarray(o, np.float32) for o in context_obs]
     ctrl = [np.asarray(u, np.float32) for u in context_controls] + [np.asarray(u, np.float32) for u in future_controls]
@@ -365,7 +456,7 @@ def rollout(model, scaler, context_obs, context_controls, future_controls, max_c
         for _ in range(len(future_controls) + 1):
             t = len(obs)
             tokens = np.concatenate([np.stack(obs), np.stack(ctrl[:t])], axis=1)[-limit:]
-            out = model(torch.as_tensor(scaler.x(tokens)[None]))
+            out = model(torch.as_tensor(scaler.x(tokens)[None], device=device))
             nxt = scaler.unscale_y(out["obs_mean"][0, -1].cpu().numpy(), tokens[-1])
             out_obs.append(nxt)
             if with_steps:

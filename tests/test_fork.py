@@ -218,3 +218,19 @@ def test_previous_discharge_count_follows_the_lineage(tmp_path):
     assert seqs["root"].frame["num_discarded_prev"].tolist() == [0.0, 0.0, 0.0, 5.0, 6.0]
     assert seqs["child"].frame["num_discarded_prev"].tolist() == [0.0, 0.0, 0.0, 5.0, 60.0]
     assert seqs["child"].first_own_row == 3
+
+
+def test_context_only_sequences_count_nowhere_but_stay_history(tmp_path):
+    root = pd.DataFrame({"sequence": "root", "step": range(1, 6), "num_discarded": 0.0, "fork_parent": None,
+                         "fork_step": None})
+    dup = pd.DataFrame({"sequence": "dup", "step": [3, 4, 5], "num_discarded": 0.0, "fork_parent": "root",
+                        "fork_step": 2})
+    child = pd.DataFrame({"sequence": "child", "step": [5, 6], "num_discarded": 0.0, "fork_parent": "dup",
+                          "fork_step": 4})
+    path = tmp_path / "t.csv"
+    pd.concat([root, dup, child]).to_csv(path, index=False)
+    seqs = {s.name: s for s in load_gathered_table(str(path), family="sequence", context_only=["dup"])}
+    assert len(seqs["dup"].own_frame()) == 0 and seqs["dup"].first_own_row == 5
+    assert seqs["child"].frame["step"].tolist() == [1, 2, 3, 4, 5, 6] and seqs["child"].first_own_row == 4
+    with pytest.raises(ValueError, match="context_only"):
+        load_gathered_table(str(path), family="sequence", context_only=["nobody"])

@@ -1,0 +1,29 @@
+# v2 round 1 (docs/v2_dataset_decisions.md decisions 12, 14, 18): the round-1 sequences and the v2 pilots, gathered with
+#   python -m pearlsim.gather <run dirs> --out data/v2/v2_round1.parquet
+# Run from the PEARLSim_dev workspace (the table path is relative to it). Used by scripts/ml/train_forecaster.py.
+name: v2_round1
+data:
+  source: table
+  path: data/v2/v2_round1.parquet
+  family: sequence          # each run-in is its own family; forks take their root's (ml.data.attach_parents)
+  exclude: []
+  family_overrides:         # held-out forks of training runs (decision 12): an unseen control change from a seen state
+    T1_smooth_load_follow: heldout_forks
+    T2_threshold_mid_approach: heldout_forks
+    RW1b_other_walk: heldout_forks
+  context_only:             # duplicates the trunk's steps 31-110 (same rod schedule and seeds); kept as D03's history
+    - S_rods_every_step
+inputs:
+  dependents: [R1_avg_FIMA_last_pass, R2_avg_FIMA_last_pass, R3_avg_FIMA_last_pass, R4_avg_FIMA_last_pass,
+               burnup_bin1_count, burnup_bin2_count, burnup_bin3_count, burnup_bin4_count, burnup_bin5_count,
+               burnup_bin6_count, burnup_bin7_count, burnup_bin8_count, burnup_bin9_count, avg_FIMA,
+               num_discarded_prev]   # features.OBSERVABLES
+targets:
+  reactivity: k
+  meshes: {power: 5, flux: 5}
+split:
+  mode: families
+  test_families: [X_test_trunk, heldout_forks]
+  folds: 3                  # six training families: two validate, four fit
+  validation_fold: 0
+  seed: 2026

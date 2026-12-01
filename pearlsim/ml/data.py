@@ -119,11 +119,14 @@ def load_v1_directory(directory, exclude=(), family=v1_family):
     return sequences
 
 
-def load_gathered_table(path, family=None, exclude=(), family_overrides=None):
+def load_gathered_table(path, family=None, exclude=(), family_overrides=None, context_only=()):
     """Sequences from a ``pearlsim.gather`` table (Parquet or CSV), one per ``sequence`` value.
 
     family: function of the sequence name (default: v1_family), or the name of a column.
     family_overrides: {sequence name: family}, see ``attach_parents``.
+    context_only: names of sequences kept only as history for their branches: none of their rows are their own
+    (``first_own_row`` = their length), so no target of theirs counts anywhere. For a sequence that duplicates
+    another but has branches (round 1: S_rods_every_step, the parent of D03). Unknown names raise ValueError.
     """
     table = pd.read_parquet(path) if path.endswith(".parquet") else pd.read_csv(path)
     sequences = []
@@ -141,4 +144,10 @@ def load_gathered_table(path, family=None, exclude=(), family_overrides=None):
     sequences = attach_parents(sequences, family_overrides)
     for seq in sequences:  # on the full history, so a branch's first own row gets its parent's count
         add_previous_discharge(seq.frame)
+    unknown = set(context_only) - {seq.name for seq in sequences}
+    if unknown:
+        raise ValueError(f"context_only sequences not in the data: {sorted(unknown)}")
+    for seq in sequences:
+        if seq.name in context_only:
+            seq.first_own_row = len(seq.frame)
     return sequences

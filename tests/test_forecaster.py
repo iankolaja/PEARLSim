@@ -111,3 +111,71 @@ def test_phase2_modes_learn_the_step_target():
     with pytest.raises(ValueError, match="phase-1 state"):
         fit(tokens, ForecasterConfig(epochs=1, mode="probe", **small), log=lambda e: None, init=None)
 
+
+
+@pytest.mark.torch
+def test_a_resumed_fit_matches_an_uninterrupted_one(tmp_path):
+    """Preemption: a fit stopped after an epoch and restarted from its checkpoint ends with the same weights."""
+    import torch
+
+    from pearlsim.ml.forecaster import ForecasterConfig, fit
+    seqs, _, _ = linear_sequences(n=12, seed=3)
+    tokens = make_tokens(seqs, OBS, CTRL, ["rho"])
+    held = make_tokens(linear_sequences(n=3, seed=4)[0], OBS, CTRL, ["rho"])
+    cfg = ForecasterConfig(chunk=16, batch_size=8, epochs=4, d_model=16, heads=2, layers=1, dropout=0.1, mode="joint")
+    straight, _, h_straight = fit(tokens, cfg, validation=held, log=lambda e: None)
+
+    class Preempted(Exception):
+        pass
+
+    def stop_after_second(entry):
+        if entry.get("epoch") == 1:
+            raise Preempted
+
+    path = str(tmp_path / "checkpoint.pt")
+    with pytest.raises(Preempted):
+        fit(tokens, cfg, validation=held, log=stop_after_second, checkpoint=path)
+    log = []
+    resumed, _, h_resumed = fit(tokens, cfg, validation=held, log=log.append, checkpoint=path)
+    assert log[0] == {"resumed_after_epoch": 1} and len(log) == 3
+    assert [e["epoch"] for e in h_resumed] == [0, 1, 2, 3]
+    assert h_resumed == h_straight
+    for name, value in straight.state_dict().items():
+        assert torch.equal(value, resumed.state_dict()[name]), name
+    with pytest.raises(ValueError, match="another configuration"):
+        fit(tokens, ForecasterConfig(**{**cfg.__dict__, "lr": 2e-3}), validation=held, log=lambda e: None,
+            checkpoint=path)
+
+
+@pytest.mark.torch
+def test_a_score_function_selects_the_kept_weights():
+    from pearlsim.ml.forecaster import ForecasterConfig, fit
+    seqs, _, _ = linear_sequences(n=8, seed=5)
+    tokens = make_tokens(seqs, OBS, CTRL)
+    scores = iter([3.0, 1.0, 2.0])
+    _, _, history = fit(tokens, ForecasterConfig(chunk=16, batch_size=4, epochs=3, d_model=16, heads=2, layers=1),
+                        log=lambda e: None, score=lambda m, s: next(scores))
+    assert [e.get("best", False) for e in history] == [True, True, False]
+    assert [e["validation_score"] for e in history] == [3.0, 1.0, 2.0]
+
+
+@pytest.mark.torch
+def test_evaluation_gives_every_position_its_full_context():
+    """sliding_outputs: position i is predicted from the `context` tokens ending at i, as in use; fixed blocks
+    would give the first positions of each block almost no history."""
+    import torch
+
+    from pearlsim.ml.forecaster import TokenScaler, build_model, sliding_outputs
+    seqs, _, _ = linear_sequences(n=1, length=50, seed=6)
+    tokens = make_tokens(seqs, OBS, CTRL)
+    scaler = TokenScaler.fit(tokens)
+    torch.manual_seed(0)
+    model = build_model(3, 2, 0, d_model=16, heads=2, layers=1, max_len=16, dropout=0.0).eval()
+    xs = tokens.x[0]
+    out = sliding_outputs(model, scaler, xs, context=16, positions=[3, 15, 16, 30, 48], batch=2)
+    with torch.no_grad():
+        for row, i in enumerate([3, 15, 16, 30, 48]):
+            window = xs[max(0, i - 15): i + 1] if i >= 16 else xs[:16]
+            slot = -1 if i >= 16 else i
+            expected = model(torch.as_tensor(scaler.x(window)[None]))["obs_mean"][0, slot].numpy()
+            assert np.allclose(out["obs_mean"][row], expected, atol=1e-6), i

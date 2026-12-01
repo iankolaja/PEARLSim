@@ -85,9 +85,10 @@ def load_sequences(cfg):
         return ml_data.load_v1_directory(d["path"], exclude=d["exclude"])
     if d["source"] == "table":
         # family_overrides: {sequence: family}, e.g. to hold out branches of training runs (list the family in
-        # split.test_families)
+        # split.test_families); context_only: sequences kept only as their branches' history
         return ml_data.load_gathered_table(d["path"], family=d.get("family"), exclude=d["exclude"],
-                                           family_overrides=d.get("family_overrides"))
+                                           family_overrides=d.get("family_overrides"),
+                                           context_only=d.get("context_only") or ())
     raise ValueError(f"unknown data source {d['source']!r}")
 
 

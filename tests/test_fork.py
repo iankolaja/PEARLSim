@@ -234,3 +234,16 @@ def test_context_only_sequences_count_nowhere_but_stay_history(tmp_path):
     assert seqs["child"].frame["step"].tolist() == [1, 2, 3, 4, 5, 6] and seqs["child"].first_own_row == 4
     with pytest.raises(ValueError, match="context_only"):
         load_gathered_table(str(path), family="sequence", context_only=["nobody"])
+
+
+def test_fixed_validation_families():
+    from pearlsim.ml import experiment
+
+    seqs = [Sequence(n, f, pd.DataFrame()) for n, f in
+            [("a", "A"), ("b", "B"), ("c", "C"), ("v1", "val"), ("v2", "val"), ("t", "T")]]
+    cfg = experiment.merge(experiment.DEFAULTS, {"split": {"test_families": ["T"], "validation_families": ["val"]}})
+    fit, val, test = experiment.split_families(cfg, seqs)
+    assert (fit, val, test) == (["A", "B", "C"], ["val"], ["T"])
+    cfg["split"]["validation_families"] = ["T"]
+    with pytest.raises(ValueError, match="validation families"):
+        experiment.split_families(cfg, seqs)

@@ -39,7 +39,7 @@ DEFAULTS = {
     "window": 8,
     "horizon": 0,
     "alignment": "corrected",  # or "paper" (window ..i-1)
-    "split": {"mode": "families", "test_families": None, "test_fraction": 0.2, "seed": 0,
+    "split": {"mode": "families", "test_families": None, "validation_families": None, "test_fraction": 0.2, "seed": 0,
               "folds": 5, "validation_fold": 0, "paper_fractions": [0.7, 0.15, 0.15]},
     "weighting": {"band_pcm": None, "outside_weight": 1.0},
     "noise": {"train": "per_epoch", "eval_draws": 5, "mape": None, "seed": 0},
@@ -100,6 +100,14 @@ def split_families(cfg, sequences):
     if unknown:
         raise ValueError(f"test families not in the data: {sorted(unknown)}")
     rest = [f for f in families if f not in test]
+    if s.get("validation_families"):
+        # fixed validation families, e.g. a few held-out forks of training runs (data.family_overrides), so that no
+        # whole run-in is taken out of training
+        val = list(s["validation_families"])
+        missing = set(val) - set(rest)
+        if missing:
+            raise ValueError(f"validation families not in the data or also test: {sorted(missing)}")
+        return [f for f in rest if f not in val], val, list(test)
     fit, val = splits.grouped_folds(rest, s["folds"], s["seed"])[s["validation_fold"]]
     return fit, val, list(test)
 

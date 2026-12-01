@@ -11,6 +11,15 @@ data:
     T1_smooth_load_follow: heldout_forks
     T2_threshold_mid_approach: heldout_forks
     RW1b_other_walk: heldout_forks
+    # validation (user, 2026-11-30): forks of training runs without forks of their own, spread over parents, stages
+    # and manoeuvres (410 own steps), so no whole run-in leaves training
+    R04c_threshold_mid_approach: validation_forks
+    ST_stepped: validation_forks
+    W3_walk_fork: validation_forks
+    D05_rod_drop: validation_forks
+    A400_rods_hold: validation_forks
+    E2_threshold_down: validation_forks
+    L03_part_power: validation_forks
   context_only:             # duplicates the trunk's steps 31-110 (same rod schedule and seeds); kept as D03's history
     - S_rods_every_step
 inputs:
@@ -24,6 +33,5 @@ targets:
 split:
   mode: families
   test_families: [X_test_trunk, heldout_forks]
-  folds: 3                  # six training families: two validate, four fit
-  validation_fold: 0
+  validation_families: [validation_forks]
   seed: 2026

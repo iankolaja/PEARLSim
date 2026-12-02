@@ -1,0 +1,68 @@
+# v1-style window models on the v2 round-1 data and split (experiments/v2_round1.yaml), to compare with the
+# transformer (scripts/ml/train_forecaster.py) on the same test set. Run from the PEARLSim_dev workspace:
+#   python -m pearlsim.ml.experiment PEARLSim/experiments/v2_round1_lstm.yaml --out runs/ml/v2_round1_v1style/lstm
+name: v2_round1_lstm
+data:
+  source: table
+  path: data/v2/v2_round1.parquet
+  family: sequence
+  exclude: []
+  family_overrides:
+    T1_smooth_load_follow: heldout_forks
+    T2_threshold_mid_approach: heldout_forks
+    RW1b_other_walk: heldout_forks
+    R04c_threshold_mid_approach: validation_forks
+    ST_stepped: validation_forks
+    W3_walk_fork: validation_forks
+    D05_rod_drop: validation_forks
+    A400_rods_hold: validation_forks
+    E2_threshold_down: validation_forks
+    L03_part_power: validation_forks
+  context_only:
+  - S_rods_every_step
+inputs:
+  dependents:
+  - R1_avg_FIMA_last_pass
+  - R2_avg_FIMA_last_pass
+  - R3_avg_FIMA_last_pass
+  - R4_avg_FIMA_last_pass
+  - burnup_bin1_count
+  - burnup_bin2_count
+  - burnup_bin3_count
+  - burnup_bin4_count
+  - burnup_bin5_count
+  - burnup_bin6_count
+  - burnup_bin7_count
+  - burnup_bin8_count
+  - burnup_bin9_count
+  - avg_FIMA
+  - num_discarded_prev
+targets:
+  reactivity: k
+  meshes:
+    power: 5
+    flux: 5
+  next_dependents: true
+split:
+  mode: families
+  test_families:
+  - X_test_trunk
+  - heldout_forks
+  validation_families:
+  - validation_forks
+  seed: 2026
+model:
+  type: lstm
+  params:
+    sizes:
+    - 256
+    - 128
+    dropout: 0.1
+    head_hidden:
+    - 64
+  train:
+    learning_rate: 0.01
+    batch_size: 1024
+    max_epochs: 500
+    patience: 25
+    weight_decay: 1.0e-05

@@ -179,3 +179,52 @@ def test_evaluation_gives_every_position_its_full_context():
             slot = -1 if i >= 16 else i
             expected = model(torch.as_tensor(scaler.x(window)[None]))["obs_mean"][0, slot].numpy()
             assert np.allclose(out["obs_mean"][row], expected, atol=1e-6), i
+
+
+@pytest.mark.torch
+def test_differentiable_rollouts_match_the_evaluation_rollouts():
+    """Stage 2 trains through rollout_training's unrolls: they must give what the evaluation rollouts give."""
+    import torch
+
+    from pearlsim.ml import train
+    from pearlsim.ml.forecaster import TokenScaler, build_model, rollout
+    from pearlsim.ml.models import SequenceRegressor
+    from pearlsim.ml.rollout_training import rollout_starts, transformer_unroll, window_unroll
+    from pearlsim.ml.windows import TargetSpec, make_windows
+    seqs, _, _ = linear_sequences(n=3, length=40, seed=7)
+    tokens = make_tokens(seqs, OBS, CTRL, ["rho"])
+    scaler = TokenScaler.fit(tokens)
+    torch.manual_seed(0)
+    model = build_model(3, 2, 1, d_model=16, heads=2, layers=1, max_len=32, dropout=0.0).eval()
+    d, u = seqs[0].frame[OBS].to_numpy(np.float32), seqs[0].frame[CTRL].to_numpy(np.float32)
+    t0, horizon = 20, 6
+    _, steps = rollout(model, scaler, d[t0 - 12:t0], u[t0 - 12:t0], u[t0:t0 + horizon], with_steps=True)
+    ctx = torch.as_tensor(np.concatenate([d[t0 - 12:t0], u[t0 - 12:t0]], axis=1)[None])
+    with torch.no_grad():
+        mean, _ = transformer_unroll(model, scaler, ctx, torch.as_tensor(u[None, t0:t0 + horizon]), 2)
+    assert np.allclose(scaler.unscale_z(mean[0].numpy()), steps, atol=1e-5)
+
+    # window model: unrolling == predicting each window built from the fed-back rows
+    ws = make_windows(seqs, CTRL + OBS, [TargetSpec("rho"), TargetSpec("d1", "next"), TargetSpec("d2", "next")],
+                      window=4, horizon=0, control_columns=[])
+    net = SequenceRegressor(3, 0, 3, horizon=0, encoder="lstm", sizes=(8,), window=4).eval()
+    scalers = train.Scalers(ws)
+    rows = seqs[0].frame[CTRL + OBS].to_numpy(np.float32)
+    with torch.no_grad():
+        out = window_unroll(net, scalers, torch.as_tensor(rows[None, t0 - 4:t0]), torch.as_tensor(u[None, t0:t0 + 2]),
+                            1)[0].numpy()
+    past = rows[t0 - 4:t0].copy()
+    for h in range(3):
+        one = copy_windows(ws, past[None])
+        pred = train.predict(net, scalers, one)[0, 0]
+        assert np.allclose(out[h] * scalers.target_std + scalers.target_mean, pred, atol=1e-5)
+        past = np.concatenate([past[1:], np.concatenate([u[t0 + h], pred[1:]])[None]]) if h < 2 else past
+    assert rollout_starts(seqs, 5, stride=10, first=8) == [(b, t) for b in range(3) for t in (8, 18, 28)]
+
+
+def copy_windows(ws, past):
+    import copy
+
+    one = copy.copy(ws.subset(np.arange(1)))
+    one.past = past.astype(np.float32)
+    return one

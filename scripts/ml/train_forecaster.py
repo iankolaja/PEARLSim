@@ -49,6 +49,24 @@ def add_derived_controls(sequences):
     return sequences
 
 
+def prepare(cfg, max_sequences=None):
+    """Sequences, split and columns exactly as a run sees them: derived controls added, mesh PCAs fitted on the
+    fit families' own rows and their scores added. Sequences with no own steps (data.context_only) are history for
+    their branches only, so they are left out of the split lists (not sampled or scored)."""
+    sequences = add_derived_controls(experiment.load_sequences(cfg))
+    fit_fams, val_fams, test_fams = experiment.split_families(cfg, sequences)
+    pick = lambda fams: [s for s in sequences if s.family in fams and len(s.own_frame())][:max_sequences]  # noqa: E731
+    pcas = {prefix: features.MeshPCA(prefix, n).fit([s.own_frame() for s in pick(fit_fams)])
+            for prefix, n in cfg["targets"]["meshes"].items()}
+    for seq in sequences:
+        for pca in pcas.values():
+            seq.frame = pca.add_scores(seq.frame)
+    return {"fit_fams": fit_fams, "val_fams": val_fams, "test_fams": test_fams, "pcas": pcas,
+            "by_split": {"fit": pick(fit_fams), "validation": pick(val_fams), "test": pick(test_fams)},
+            "obs": list(cfg["inputs"]["dependents"]), "ctrl": list(cfg["inputs"]["controls"]) + DERIVED,
+            "step": ["keff_eos"] + [name for pca in pcas.values() for name in pca.names]}
+
+
 def rollout_k_errors(model, scaler, sequences, obs, ctrl, horizon, stride, context, first=8):
     """|k error| in pcm by horizon 0..horizon. A rollout starts at row t0 with rows max(0, t0-context)..t0-1 known;
     horizon h predicts the k of step t0-1+h. Only steps that are the sequence's own count."""
@@ -109,19 +127,11 @@ def main(argv=None):
     start = time.time()
 
     cfg = experiment.load_config(args.config)
-    sequences = add_derived_controls(experiment.load_sequences(cfg))
-    fit_fams, val_fams, test_fams = experiment.split_families(cfg, sequences)
-    # sequences with no own steps (data.context_only) are history for their branches only: not sampled or scored
-    pick = lambda fams: [s for s in sequences if s.family in fams and len(s.own_frame())][: args.max_sequences]  # noqa: E731
-    pcas = {prefix: features.MeshPCA(prefix, n).fit([s.own_frame() for s in pick(fit_fams)])
-            for prefix, n in cfg["targets"]["meshes"].items()}
-    for seq in sequences:
-        for pca in pcas.values():
-            seq.frame = pca.add_scores(seq.frame)
-    obs = list(cfg["inputs"]["dependents"])
-    ctrl = list(cfg["inputs"]["controls"]) + DERIVED
-    step = ["keff_eos"] + [name for pca in pcas.values() for name in pca.names]
-    train, val, test = (make_tokens(pick(f), obs, ctrl, step) for f in (fit_fams, val_fams, test_fams))
+    data = prepare(cfg, args.max_sequences)
+    fit_fams, val_fams, test_fams, pcas = data["fit_fams"], data["val_fams"], data["test_fams"], data["pcas"]
+    obs, ctrl, step = data["obs"], data["ctrl"], data["step"]
+    fit_seqs, val_seqs, test_seqs = (data["by_split"][k] for k in ("fit", "validation", "test"))
+    train, val, test = (make_tokens(seqs, obs, ctrl, step) for seqs in (fit_seqs, val_seqs, test_seqs))
     print(f"tokens: fit {sum(map(len, train.x))} in {len(train.x)} sequences, validation {sum(map(len, val.x))}, "
           f"test {sum(map(len, test.x))}; {len(obs)} observables, {len(ctrl)} controls, {len(step)} step targets",
           flush=True)
@@ -135,10 +145,9 @@ def main(argv=None):
     y = np.concatenate(train.y)
     noise_var = (features.NoiseModel().sigmas(obs) * np.abs(y).mean(axis=0) / scaler.y_std) ** 2
     k_noise = args.k_noise_pcm or 1e5 * float(np.nanmedian(np.concatenate(
-        [s.own_frame()["keff_eos_unc"].to_numpy() for s in pick(fit_fams)])))
+        [s.own_frame()["keff_eos_unc"].to_numpy() for s in fit_seqs])))
     step_noise_var = np.zeros(len(step), np.float32)
     step_noise_var[0] = (k_noise / 1e5 / scaler.z_std[0]) ** 2
-    val_seqs = pick(val_fams)
 
     def score(model, sc):
         return rollout_k_errors(model, sc, val_seqs, obs, ctrl, args.horizon, args.stride, args.chunk)[-1]
@@ -153,7 +162,7 @@ def main(argv=None):
         "history": history, "seconds": time.time() - start,
         "test": {"teacher_forced_nll": evaluate(model, scaler, test, config),
                  "teacher_forced_step_mae": step_errors(model, scaler, test, config.chunk, args.device),
-                 f"rollout_k_mae_pcm_by_horizon": rollout_k_errors(model, scaler, pick(test_fams), obs, ctrl,
+                 f"rollout_k_mae_pcm_by_horizon": rollout_k_errors(model, scaler, test_seqs, obs, ctrl,
                                                                    args.horizon, args.stride, args.chunk)},
     }
     with open(os.path.join(args.out, "results.json"), "w") as f:

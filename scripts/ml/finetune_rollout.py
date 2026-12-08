@@ -94,6 +94,9 @@ def main(argv=None):
     check_pcas(pcas, data["pcas"])
     obs, ctrl, step = saved["obs"], saved["ctrl"], saved["step"]
     fit_s, val_s, test_s = (data["by_split"][k] for k in ("fit", "validation", "test"))
+    derive = data["derive"]
+    if derive is not None and ctrl != data["ctrl"]:
+        raise SystemExit("the stage-1 run's control columns differ from the config's (k-infinity feature)")
     train_mean = float(np.mean(np.concatenate([s.own_frame()["keff_eos"].to_numpy() for s in fit_s])))
     arrays = [{"obs": s.frame[obs].to_numpy(np.float32), "ctrl": s.frame[ctrl].to_numpy(np.float32),
                "k": s.frame["keff_eos"].to_numpy(np.float32), "own": s.first_own_row} for s in fit_s]
@@ -127,7 +130,7 @@ def main(argv=None):
             ctx = torch.as_tensor(np.stack([np.concatenate([arrays[b]["obs"][t0 - L:t0], arrays[b]["ctrl"][t0 - L:t0]],
                                                            axis=1) for b, t0 in batch]), device=device)
             fut = torch.as_tensor(np.stack([arrays[b]["ctrl"][t0:t0 + H] for b, t0 in batch]), device=device)
-            mean, log_var = transformer_unroll(model, scaler, ctx, fut, len(obs))
+            mean, log_var = transformer_unroll(model, scaler, ctx, fut, len(obs), derive)
             k = np.stack([arrays[b]["k"][t0 - 1:t0 + H] for b, t0 in batch])
             mask = np.stack([np.arange(t0 - 1, t0 + H) >= arrays[b]["own"] for b, t0 in batch])
             z = torch.as_tensor((k - scaler.z_mean[0]) / scaler.z_std[0], dtype=torch.float32, device=device)
@@ -135,7 +138,7 @@ def main(argv=None):
                                    torch.as_tensor(mask, dtype=torch.float32, device=device), step_floor[0])
 
         def validation_score():
-            return rollout_k_errors(model, scaler, val_s, obs, ctrl, H, args.stride, context)[-1]
+            return rollout_k_errors(model, scaler, val_s, obs, ctrl, H, args.stride, context, derive=derive)[-1]
 
         optimiser = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=fconf.weight_decay)
     else:
@@ -158,7 +161,7 @@ def main(argv=None):
         def rollout_loss(batch):
             past = torch.as_tensor(np.stack([rows[b][t0 - WINDOW:t0] for b, t0 in batch]), device=device)
             fut = torch.as_tensor(np.stack([arrays[b]["ctrl"][t0:t0 + H] for b, t0 in batch]), device=device)
-            out = window_unroll(model, scaler, past, fut, len(step))
+            out = window_unroll(model, scaler, past, fut, len(step), derive)
             k = np.stack([arrays[b]["k"][t0 - 1:t0 + H] for b, t0 in batch])
             mask = torch.as_tensor(np.stack([np.arange(t0 - 1, t0 + H) >= arrays[b]["own"] for b, t0 in batch]),
                                    dtype=torch.float32, device=device)
@@ -166,7 +169,7 @@ def main(argv=None):
             return (((out[..., 0] - z) ** 2) * mask).sum() / mask.sum().clamp(min=1)
 
         def validation_score():
-            e = rollout_errors(model, scaler, val_s, ctrl, obs, len(step), H, args.stride, train_mean)
+            e = rollout_errors(model, scaler, val_s, ctrl, obs, len(step), H, args.stride, train_mean, derive=derive)
             return float(np.mean(np.concatenate([v["model"][H] for v in e.values() if v["model"][H]])))
 
         optimiser = torch.optim.Adam(model.parameters(), lr=lr)
@@ -226,9 +229,10 @@ def main(argv=None):
     horizons = [0, 5, 10] if H >= 10 else [0, H]
     if args.kind == "transformer":
         errors = errors_by_sequence(model, scaler, test_s, obs, ctrl, max(horizons), args.stride,
-                                    results1["args"]["chunk"], train_mean)
+                                    results1["args"]["chunk"], train_mean, derive=derive)
     else:
-        errors = rollout_errors(model, scaler, test_s, ctrl, obs, len(step), max(horizons), args.stride, train_mean)
+        errors = rollout_errors(model, scaler, test_s, ctrl, obs, len(step), max(horizons), args.stride, train_mean,
+                                derive=derive)
     rows_, pooled = summarise(errors, horizons)
     keep = {n: v for n, v in rows_.items() if n != "X_fuel_surge"}
     weight = sum(v["n_starts"] for v in keep.values()) or 1

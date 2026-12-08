@@ -435,14 +435,17 @@ def evaluate(model, scaler, tokens, config=ForecasterConfig(), noise_var=None, s
     return {key: sums[key] / counts[key] for key in sums}
 
 
-def rollout(model, scaler, context_obs, context_controls, future_controls, max_context=None, with_steps=False):
+def rollout(model, scaler, context_obs, context_controls, future_controls, max_context=None, with_steps=False,
+            derive=None):
     """Autoregressive forecast (unscaled means).
 
     context_obs (T0, n_obs) and context_controls (T0, n_ctrl): the known rows D_0..D_{T0-1}, u_0..u_{T0-1};
     future_controls (H, n_ctrl): u_{T0} .. u_{T0+H-1}. Returns the observables D_{T0} .. D_{T0+H} as (H+1, n_obs),
     each fed back as the next token's measurements; with ``with_steps`` also the step quantities of steps
     T0-1 .. T0+H-1 as (H+1, n_step) (horizon 0 is the decision step T0-1, as in ``pearlsim.ml.windows``).
-    ``max_context`` (default: the model's max_len) truncates history.
+    ``max_context`` (default: the model's max_len) truncates history. ``derive(observables, controls)``, when
+    given, recomputes a step's control-side inputs that depend on its observables (``kinf.KinfDerive``) from the
+    predicted observables, before that step's token is formed.
     """
     import torch
 
@@ -461,6 +464,8 @@ def rollout(model, scaler, context_obs, context_controls, future_controls, max_c
             out_obs.append(nxt)
             if with_steps:
                 out_step.append(scaler.unscale_z(out["step_mean"][0, -1].cpu().numpy()))
+            if derive is not None and t < len(ctrl):
+                ctrl[t] = derive(nxt, ctrl[t])
             obs.append(nxt.astype(np.float32))
     if with_steps:
         return np.stack(out_obs), np.stack(out_step)

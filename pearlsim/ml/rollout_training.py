@@ -10,6 +10,9 @@ from true inputs only).
   predicts the change D_{i+1} - D_i (``TokenScaler`` delta mode) or D_{i+1}.
 * ``window_unroll``: a v1-style window model (``models.SequenceRegressor``, horizon 0); rows [u_i, D_i] (controls
   first), targets [step targets..., next observables...] standardised by ``train.Scalers``; the window slides on.
+
+``derive`` (``kinf.KinfDerive``), when given, recomputes control-side inputs that depend on the observables (the
+k-infinity feature, from the predicted mean discharge burnup) for every fed-back step, differentiably.
 """
 
 import numpy as np
@@ -21,7 +24,7 @@ def _t(a, device):
     return torch.as_tensor(np.asarray(a, dtype=np.float32), device=device)
 
 
-def transformer_unroll(model, scaler, context, future_controls, n_obs):
+def transformer_unroll(model, scaler, context, future_controls, n_obs, derive=None):
     """Roll the causal forecaster out from ``context`` (B, L, n_obs + n_ctrl), unscaled tokens, under
     ``future_controls`` (B, H, n_ctrl), unscaled. Returns (step_mean, step_log_var), each (B, H+1, n_step) in the
     scaler's step units; ``model.max_len`` must be >= L + H."""
@@ -40,11 +43,12 @@ def transformer_unroll(model, scaler, context, future_controls, n_obs):
             last = tokens[:, -1, :n_obs]
             change = out["obs_mean"][:, -1] * y_std + y_mean
             nxt = (last + change) if scaler.delta else change
-            tokens = torch.cat([tokens, torch.cat([nxt, future_controls[:, h]], dim=1)[:, None]], dim=1)
+            controls = future_controls[:, h] if derive is None else derive.torch(nxt, future_controls[:, h])
+            tokens = torch.cat([tokens, torch.cat([nxt, controls], dim=1)[:, None]], dim=1)
     return torch.stack(means, dim=1), torch.stack(log_vars, dim=1)
 
 
-def window_unroll(net, scalers, past, future_controls, n_step):
+def window_unroll(net, scalers, past, future_controls, n_step, derive=None):
     """Roll a window model out from ``past`` (B, W, n_ctrl + n_obs), unscaled rows with the controls first, under
     ``future_controls`` (B, H, n_ctrl), unscaled. Returns the standardised predictions (B, H+1, n_targets): at horizon
     h the step targets of step t0-1+h and the observables of step t0+h."""
@@ -60,7 +64,8 @@ def window_unroll(net, scalers, past, future_controls, n_step):
         outputs.append(out)
         if h < future_controls.shape[1]:
             observed = out[:, n_step:] * t_std[n_step:] + t_mean[n_step:]
-            row = torch.cat([future_controls[:, h], observed], dim=1)
+            controls = future_controls[:, h] if derive is None else derive.torch(observed, future_controls[:, h])
+            row = torch.cat([controls, observed], dim=1)
             past = torch.cat([past[:, 1:], row[:, None]], dim=1)
     return torch.stack(outputs, dim=1)
 

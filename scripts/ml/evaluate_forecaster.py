@@ -26,9 +26,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.abspath(os.path.join(HERE, "..", "..")))
 sys.path.insert(0, HERE)
 
-from pearlsim.ml import experiment  # noqa: E402
 from pearlsim.ml.forecaster import TokenScaler, build_model, rollout  # noqa: E402
-from train_forecaster import add_derived_controls  # noqa: E402
+from train_forecaster import prepare  # noqa: E402
 
 
 def load_run(run_dir):
@@ -47,17 +46,16 @@ def load_run(run_dir):
 
 
 def sequences_of(results, pcas, split):
-    cfg = results["config"]
-    sequences = add_derived_controls(experiment.load_sequences(cfg))
-    for seq in sequences:
-        for pca in pcas.values():
-            seq.frame = pca.add_scores(seq.frame)
-    families = results["split"]["validation" if split == "validation" else split]
-    fit = [s for s in sequences if s.family in results["split"]["fit"] and len(s.own_frame())]
-    return [s for s in sequences if s.family in families and len(s.own_frame())], fit
+    """(split sequences, fit sequences, derive) exactly as the run prepared them (train_forecaster.prepare, whose
+    refitted mesh PCAs must equal the run's)."""
+    data = prepare(results["config"])
+    for prefix, pca in pcas.items():
+        if not np.allclose(pca.pca.components_, data["pcas"][prefix].pca.components_, atol=1e-8):
+            raise SystemExit(f"the {prefix} PCA refitted on the data differs from the run's: different data")
+    return data["by_split"][split], data["by_split"]["fit"], data["derive"]
 
 
-def errors_by_sequence(model, scaler, seqs, obs, ctrl, horizon, stride, context, train_mean, first=8):
+def errors_by_sequence(model, scaler, seqs, obs, ctrl, horizon, stride, context, train_mean, first=8, derive=None):
     """{sequence: {method: [list of |error| pcm per horizon]}} over the samples rollout_k_errors scores."""
     out = {}
     for seq in seqs:
@@ -68,7 +66,8 @@ def errors_by_sequence(model, scaler, seqs, obs, ctrl, horizon, stride, context,
             if t0 - 1 + horizon < seq.first_own_row:
                 continue
             lo = max(0, t0 - context)
-            _, steps = rollout(model, scaler, d[lo:t0], u[lo:t0], u[t0:t0 + horizon], with_steps=True)
+            _, steps = rollout(model, scaler, d[lo:t0], u[lo:t0], u[t0:t0 + horizon], with_steps=True,
+                               derive=derive)
             for h in range(horizon + 1):
                 r = t0 - 1 + h
                 if r < seq.first_own_row:
@@ -105,11 +104,11 @@ def main(argv=None):
         key = json.dumps(results["config"], sort_keys=True, default=str)
         if key not in cache:  # the PCA differs per run only through the fit data, which the config fixes
             cache[key] = sequences_of(results, pcas, args.split)
-        seqs, fit = cache[key]
+        seqs, fit, derive = cache[key]
         train_mean = float(np.mean(np.concatenate([s.own_frame()["keff_eos"].to_numpy() for s in fit])))
         horizon = max(args.horizons)
         errors = errors_by_sequence(model, scaler, seqs, saved["obs"], saved["ctrl"], horizon, a["stride"],
-                                    a["chunk"], train_mean)
+                                    a["chunk"], train_mean, derive=derive)
         rows, pooled = summarise(errors, args.horizons)
         print(f"\n== {run_dir} ({args.split}; mean |k error| pcm at horizons {args.horizons})")
         print(f"{'sequence':30s} {'starts':>6s}  {'model':>20s}  {'oracle last k':>20s}  {'k=1':>20s}")

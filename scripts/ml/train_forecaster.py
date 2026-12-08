@@ -61,13 +61,23 @@ def prepare(cfg, max_sequences=None):
     for seq in sequences:
         for pca in pcas.values():
             seq.frame = pca.add_scores(seq.frame)
+    ctrl = list(cfg["inputs"]["controls"]) + DERIVED
+    derive = None
+    if cfg["inputs"].get("kinf_table"):  # k-infinity lattice feature (pearlsim.ml.kinf), recomputed in rollouts
+        from pearlsim.ml import kinf
+
+        table = kinf.KinfTable.from_csv(cfg["inputs"]["kinf_table"])
+        for seq in sequences:
+            kinf.add_kinf_inputs(seq.frame, table)
+        ctrl += [kinf.FUEL_SHARE, kinf.FEATURE]
+        derive = kinf.KinfDerive(table, ctrl, list(cfg["inputs"]["dependents"]))
     return {"fit_fams": fit_fams, "val_fams": val_fams, "test_fams": test_fams, "pcas": pcas,
             "by_split": {"fit": pick(fit_fams), "validation": pick(val_fams), "test": pick(test_fams)},
-            "obs": list(cfg["inputs"]["dependents"]), "ctrl": list(cfg["inputs"]["controls"]) + DERIVED,
+            "obs": list(cfg["inputs"]["dependents"]), "ctrl": ctrl, "derive": derive,
             "step": ["keff_eos"] + [name for pca in pcas.values() for name in pca.names]}
 
 
-def rollout_k_errors(model, scaler, sequences, obs, ctrl, horizon, stride, context, first=8):
+def rollout_k_errors(model, scaler, sequences, obs, ctrl, horizon, stride, context, first=8, derive=None):
     """|k error| in pcm by horizon 0..horizon. A rollout starts at row t0 with rows max(0, t0-context)..t0-1 known;
     horizon h predicts the k of step t0-1+h. Only steps that are the sequence's own count."""
     errors = [[] for _ in range(horizon + 1)]
@@ -78,7 +88,8 @@ def rollout_k_errors(model, scaler, sequences, obs, ctrl, horizon, stride, conte
             if t0 - 1 + horizon < seq.first_own_row:
                 continue
             lo = max(0, t0 - context)
-            _, steps = rollout(model, scaler, d[lo:t0], u[lo:t0], u[t0:t0 + horizon], with_steps=True)
+            _, steps = rollout(model, scaler, d[lo:t0], u[lo:t0], u[t0:t0 + horizon], with_steps=True,
+                               derive=derive)
             for h in range(horizon + 1):
                 if t0 - 1 + h >= seq.first_own_row:
                     errors[h].append(1e5 * abs(steps[h, 0] - k[t0 - 1 + h]))
@@ -150,7 +161,8 @@ def main(argv=None):
     step_noise_var[0] = (k_noise / 1e5 / scaler.z_std[0]) ** 2
 
     def score(model, sc):
-        return rollout_k_errors(model, sc, val_seqs, obs, ctrl, args.horizon, args.stride, args.chunk)[-1]
+        return rollout_k_errors(model, sc, val_seqs, obs, ctrl, args.horizon, args.stride, args.chunk,
+                                derive=data["derive"])[-1]
 
     model, scaler, history = fit(train, config, validation=val, noise_var=noise_var, scaler=scaler,
                                  step_noise_var=step_noise_var, checkpoint=os.path.join(args.out, "checkpoint.pt"),
@@ -163,7 +175,8 @@ def main(argv=None):
         "test": {"teacher_forced_nll": evaluate(model, scaler, test, config),
                  "teacher_forced_step_mae": step_errors(model, scaler, test, config.chunk, args.device),
                  f"rollout_k_mae_pcm_by_horizon": rollout_k_errors(model, scaler, test_seqs, obs, ctrl,
-                                                                   args.horizon, args.stride, args.chunk)},
+                                                                   args.horizon, args.stride, args.chunk,
+                                                                   derive=data["derive"])},
     }
     with open(os.path.join(args.out, "results.json"), "w") as f:
         json.dump(results, f, indent=1, default=str)

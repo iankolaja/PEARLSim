@@ -71,13 +71,25 @@ def prepare(cfg, max_sequences=None):
             kinf.add_kinf_inputs(seq.frame, table)
         ctrl += [kinf.FUEL_SHARE, kinf.FEATURE]
         derive = kinf.KinfDerive(table, ctrl, list(cfg["inputs"]["dependents"]))
+    k_target, baseline = "keff_eos", None
+    if cfg["targets"].get("physics_baseline"):  # the model learns k - k_phys (pearlsim.ml.physics_baseline)
+        from pearlsim.ml.physics_baseline import PhysicsBaseline
+
+        if derive is None:
+            raise ValueError("targets.physics_baseline needs inputs.kinf_table")
+        baseline = PhysicsBaseline.fit(pick(fit_fams), ctrl)
+        for seq in sequences:
+            seq.frame["k_phys"] = baseline.frame_values(seq.frame)
+            seq.frame["k_residual"] = seq.frame["keff_eos"] - seq.frame["k_phys"]
+        k_target = "k_residual"
     return {"fit_fams": fit_fams, "val_fams": val_fams, "test_fams": test_fams, "pcas": pcas,
             "by_split": {"fit": pick(fit_fams), "validation": pick(val_fams), "test": pick(test_fams)},
-            "obs": list(cfg["inputs"]["dependents"]), "ctrl": ctrl, "derive": derive,
-            "step": ["keff_eos"] + [name for pca in pcas.values() for name in pca.names]}
+            "obs": list(cfg["inputs"]["dependents"]), "ctrl": ctrl, "derive": derive, "baseline": baseline,
+            "step": [k_target] + [name for pca in pcas.values() for name in pca.names]}
 
 
-def rollout_k_errors(model, scaler, sequences, obs, ctrl, horizon, stride, context, first=8, derive=None):
+def rollout_k_errors(model, scaler, sequences, obs, ctrl, horizon, stride, context, first=8, derive=None,
+                     baseline=None):
     """|k error| in pcm by horizon 0..horizon. A rollout starts at row t0 with rows max(0, t0-context)..t0-1 known;
     horizon h predicts the k of step t0-1+h. Only steps that are the sequence's own count."""
     errors = [[] for _ in range(horizon + 1)]
@@ -89,7 +101,7 @@ def rollout_k_errors(model, scaler, sequences, obs, ctrl, horizon, stride, conte
                 continue
             lo = max(0, t0 - context)
             _, steps = rollout(model, scaler, d[lo:t0], u[lo:t0], u[t0:t0 + horizon], with_steps=True,
-                               derive=derive)
+                               derive=derive, baseline=baseline)
             for h in range(horizon + 1):
                 if t0 - 1 + h >= seq.first_own_row:
                     errors[h].append(1e5 * abs(steps[h, 0] - k[t0 - 1 + h]))
@@ -110,7 +122,7 @@ def step_errors(model, scaler, tokens, context, device):
         errors.append(np.abs(pred - tokens.z[b][positions]))
     e = np.concatenate(errors).mean(axis=0)
     result = dict(zip(tokens.step_columns, e.tolist(), strict=True))
-    result["keff_eos"] *= 1e5
+    result["k_pcm"] = 1e5 * result.pop(tokens.step_columns[0])  # k or k - k_phys: the same error at known steps
     return result
 
 
@@ -162,21 +174,23 @@ def main(argv=None):
 
     def score(model, sc):
         return rollout_k_errors(model, sc, val_seqs, obs, ctrl, args.horizon, args.stride, args.chunk,
-                                derive=data["derive"])[-1]
+                                derive=data["derive"], baseline=data["baseline"])[-1]
 
     model, scaler, history = fit(train, config, validation=val, noise_var=noise_var, scaler=scaler,
                                  step_noise_var=step_noise_var, checkpoint=os.path.join(args.out, "checkpoint.pt"),
                                  score=score, log=lambda e: print(json.dumps(e), flush=True))
     results = {
         "config": cfg, "args": vars(args), "forecaster": asdict(config),
-        "columns": {"observables": obs, "controls": ctrl, "step": step}, "k_noise_pcm": k_noise,
+        "columns": {"observables": obs, "controls": ctrl, "step": step},
+        "physics_baseline": None if data["baseline"] is None else data["baseline"].coefficients(), "k_noise_pcm": k_noise,
         "split": {"fit": fit_fams, "validation": val_fams, "test": test_fams},
         "history": history, "seconds": time.time() - start,
         "test": {"teacher_forced_nll": evaluate(model, scaler, test, config),
                  "teacher_forced_step_mae": step_errors(model, scaler, test, config.chunk, args.device),
                  f"rollout_k_mae_pcm_by_horizon": rollout_k_errors(model, scaler, test_seqs, obs, ctrl,
                                                                    args.horizon, args.stride, args.chunk,
-                                                                   derive=data["derive"])},
+                                                                   derive=data["derive"],
+                                                                   baseline=data["baseline"])},
     }
     with open(os.path.join(args.out, "results.json"), "w") as f:
         json.dump(results, f, indent=1, default=str)

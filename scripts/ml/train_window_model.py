@@ -52,7 +52,7 @@ def build(n_features, n_targets, dropout=0.1):
 
 
 def rollout_errors(net, scalers, sequences, ctrl, obs, n_step, horizon, stride, train_mean, first=WINDOW,
-                   derive=None):
+                   derive=None, baseline=None):
     """{sequence: {method: [|error| pcm list per horizon]}} as evaluate_forecaster.errors_by_sequence."""
     import torch
 
@@ -69,8 +69,11 @@ def rollout_errors(net, scalers, sequences, ctrl, obs, n_step, horizon, stride, 
             past = torch.as_tensor(np.stack([rows[t0 - WINDOW:t0] for t0 in starts]), device=device)
             fut = torch.as_tensor(np.stack([u[t0:t0 + horizon] for t0 in starts]), device=device)
             with torch.no_grad():
-                pred = window_unroll(net, scalers, past, fut, n_step, derive).cpu().numpy()
+                out = window_unroll(net, scalers, past, fut, n_step, derive, baseline)
+            pred = (out[0] if baseline is not None else out).cpu().numpy()
             k_pred = pred[:, :, 0] * scalers.target_std[0] + scalers.target_mean[0]
+            if baseline is not None:  # the first target is k - k_phys
+                k_pred = k_pred + out[1].cpu().numpy()
             for i, t0 in enumerate(starts):
                 for h in range(horizon + 1):
                     r = t0 - 1 + h
@@ -140,7 +143,7 @@ def main(argv=None):
     pooled = {}
     for split, seqs in (("validation", val_s), ("test", test_s)):
         errors = rollout_errors(net, scalers, seqs, ctrl, obs, len(step), max(args.horizons), args.stride, train_mean,
-                                derive=data["derive"])
+                                derive=data["derive"], baseline=data["baseline"])
         pooled[split] = report(errors, args.horizons, train_mean, split,
                                os.path.join(args.out, f"evaluation_{split}.json"))
     results = {"args": vars(args), "config": cfg, "columns": {"inputs": ctrl + obs, "step": step, "next": obs},

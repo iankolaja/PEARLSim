@@ -52,10 +52,11 @@ def sequences_of(results, pcas, split):
     for prefix, pca in pcas.items():
         if not np.allclose(pca.pca.components_, data["pcas"][prefix].pca.components_, atol=1e-8):
             raise SystemExit(f"the {prefix} PCA refitted on the data differs from the run's: different data")
-    return data["by_split"][split], data["by_split"]["fit"], data["derive"]
+    return data["by_split"][split], data["by_split"]["fit"], data["derive"], data["baseline"]
 
 
-def errors_by_sequence(model, scaler, seqs, obs, ctrl, horizon, stride, context, train_mean, first=8, derive=None):
+def errors_by_sequence(model, scaler, seqs, obs, ctrl, horizon, stride, context, train_mean, first=8, derive=None,
+                       baseline=None):
     """{sequence: {method: [list of |error| pcm per horizon]}} over the samples rollout_k_errors scores."""
     out = {}
     for seq in seqs:
@@ -67,7 +68,7 @@ def errors_by_sequence(model, scaler, seqs, obs, ctrl, horizon, stride, context,
                 continue
             lo = max(0, t0 - context)
             _, steps = rollout(model, scaler, d[lo:t0], u[lo:t0], u[t0:t0 + horizon], with_steps=True,
-                               derive=derive)
+                               derive=derive, baseline=baseline)
             for h in range(horizon + 1):
                 r = t0 - 1 + h
                 if r < seq.first_own_row:
@@ -104,11 +105,11 @@ def main(argv=None):
         key = json.dumps(results["config"], sort_keys=True, default=str)
         if key not in cache:  # the PCA differs per run only through the fit data, which the config fixes
             cache[key] = sequences_of(results, pcas, args.split)
-        seqs, fit, derive = cache[key]
+        seqs, fit, derive, baseline = cache[key]
         train_mean = float(np.mean(np.concatenate([s.own_frame()["keff_eos"].to_numpy() for s in fit])))
         horizon = max(args.horizons)
         errors = errors_by_sequence(model, scaler, seqs, saved["obs"], saved["ctrl"], horizon, a["stride"],
-                                    a["chunk"], train_mean, derive=derive)
+                                    a["chunk"], train_mean, derive=derive, baseline=baseline)
         rows, pooled = summarise(errors, args.horizons)
         print(f"\n== {run_dir} ({args.split}; mean |k error| pcm at horizons {args.horizons})")
         print(f"{'sequence':30s} {'starts':>6s}  {'model':>20s}  {'oracle last k':>20s}  {'k=1':>20s}")

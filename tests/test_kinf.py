@@ -140,3 +140,66 @@ def test_rollouts_recompute_the_feature_from_predicted_burnup():
     with torch.no_grad():
         mean, _ = transformer_unroll(model, scaler, ctx, torch.as_tensor(u[None, t0:t0 + h]), 2, derive)
     assert np.allclose(scaler.unscale_z(mean[0].numpy()), with_feature, atol=1e-4)
+
+
+# ---------------------------------------------------------------- physics baseline (pearlsim.ml.physics_baseline)
+
+def test_physics_baseline_recovers_known_coefficients():
+    import pandas as pd
+
+    from pearlsim.ml.data import Sequence
+    from pearlsim.ml.physics_baseline import PhysicsBaseline
+    rng = np.random.default_rng(0)
+    seqs = []
+    for s in range(6):
+        n = 80
+        f = pd.DataFrame({"power": 2.8e8 * np.clip(np.cumsum(rng.normal(0.005, 0.01, n)), 0, 1),
+                          "rod_worth_dk": np.clip(0.02 + np.cumsum(rng.normal(0, 0.001, n)), 0, 0.039),
+                          "graphite_insertion_fraction": np.linspace(0.8, 0.0, n),
+                          "kinf_lattice": 1.3 - 0.003 * np.arange(n) + rng.normal(0, 0.002, n)})
+        f["keff_eos"] = 0.8 * f["kinf_lattice"] - 0.03 * f["power"] / 2.8e8 - 0.9 * f["rod_worth_dk"] + 0.15
+        seqs.append(Sequence(f"s{s}", f"s{s}", f))
+    ctrl = ["power", "graphite_insertion_fraction", "rod_worth_dk", "kinf_lattice"]
+    b = PhysicsBaseline.fit(seqs, ctrl)
+    assert b.coefficients() == pytest.approx({"a_kinf": 0.8, "b_rod_worth": 0.9, "c_power_fraction": -0.03, "d": 0.15},
+                                             abs=2e-3)
+    rows = seqs[0].frame[ctrl].to_numpy()
+    assert np.allclose(b(rows), seqs[0].frame["keff_eos"], atol=1e-6)
+    import torch
+    assert np.allclose(b.torch(torch.as_tensor(rows)).numpy(), b(rows))
+
+
+@pytest.mark.torch
+def test_rollouts_add_the_physics_baseline_consistently():
+    """forecaster.rollout and transformer_unroll give the same k when the model learns k - k_phys."""
+    import pandas as pd
+    import torch
+
+    from pearlsim.ml.data import Sequence
+    from pearlsim.ml.forecaster import TokenScaler, build_model, make_tokens, rollout
+    from pearlsim.ml.kinf import FEATURE, FUEL_SHARE, KinfDerive
+    from pearlsim.ml.physics_baseline import PhysicsBaseline
+    from pearlsim.ml.rollout_training import transformer_unroll
+    rng = np.random.default_rng(1)
+    n = 40
+    frame = pd.DataFrame({"avg_FIMA": np.linspace(1, 15, n), "d2": rng.normal(0, 1, n),
+                          "power": rng.uniform(0.3, 1, n) * 2.8e8, FUEL_SHARE: rng.uniform(0.2, 1, n),
+                          "power_per_fuel_pebble_est": rng.uniform(500, 2000, n), "rod_worth_dk": rng.uniform(0, 0.03, n),
+                          "k": rng.normal(0, 0.01, n)})
+    table = synthetic_table()
+    frame[FEATURE] = table(frame[FUEL_SHARE], frame["power_per_fuel_pebble_est"], frame["avg_FIMA"])
+    obs, ctrl = ["avg_FIMA", "d2"], ["power", FUEL_SHARE, "power_per_fuel_pebble_est", "rod_worth_dk", FEATURE]
+    tokens = make_tokens([Sequence("s", "s", frame)], obs, ctrl, ["k"])
+    scaler = TokenScaler.fit(tokens)
+    torch.manual_seed(0)
+    model = build_model(7, 2, 1, d_model=16, heads=2, layers=1, max_len=32, dropout=0.0).eval()
+    derive, base = KinfDerive(table, ctrl, obs), PhysicsBaseline(0.8, 0.9, -0.03, 0.15, ctrl)
+    d, u = frame[obs].to_numpy(np.float32), frame[ctrl].to_numpy(np.float32)
+    t0, h = 20, 5
+    _, k_np = rollout(model, scaler, d[t0 - 10:t0], u[t0 - 10:t0], u[t0:t0 + h], with_steps=True, derive=derive,
+                      baseline=base)
+    ctx = torch.as_tensor(np.concatenate([d[t0 - 10:t0], u[t0 - 10:t0]], axis=1)[None])
+    with torch.no_grad():
+        mean, _, kphys = transformer_unroll(model, scaler, ctx, torch.as_tensor(u[None, t0:t0 + h]), 2, derive, base)
+    assert np.allclose(scaler.unscale_z(mean[0].numpy())[:, 0] + kphys[0].numpy(), k_np[:, 0], atol=1e-4)
+    assert np.isclose(kphys[0, 0].item(), base(u[t0 - 1]), atol=1e-5)  # horizon 0: the last known step's controls

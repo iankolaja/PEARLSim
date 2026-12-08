@@ -24,19 +24,22 @@ def _t(a, device):
     return torch.as_tensor(np.asarray(a, dtype=np.float32), device=device)
 
 
-def transformer_unroll(model, scaler, context, future_controls, n_obs, derive=None):
+def transformer_unroll(model, scaler, context, future_controls, n_obs, derive=None, baseline=None):
     """Roll the causal forecaster out from ``context`` (B, L, n_obs + n_ctrl), unscaled tokens, under
     ``future_controls`` (B, H, n_ctrl), unscaled. Returns (step_mean, step_log_var), each (B, H+1, n_step) in the
-    scaler's step units; ``model.max_len`` must be >= L + H."""
+    scaler's step units; ``model.max_len`` must be >= L + H. With ``baseline`` (``physics_baseline``) also k_phys
+    (B, H+1) of each step's token, to add to the first step quantity."""
     import torch
 
     device = context.device
     mean, std = _t(scaler.mean, device), _t(scaler.std, device)
     y_mean, y_std = _t(scaler.y_mean, device), _t(scaler.y_std, device)
     tokens = context
-    means, log_vars = [], []
+    means, log_vars, kphys = [], [], []
     for h in range(future_controls.shape[1] + 1):
         out = model((tokens - mean) / std)
+        if baseline is not None:
+            kphys.append(baseline.torch(tokens[:, -1, n_obs:]))
         means.append(out["step_mean"][:, -1])
         log_vars.append(out["step_log_var"][:, -1])
         if h < future_controls.shape[1]:
@@ -45,21 +48,27 @@ def transformer_unroll(model, scaler, context, future_controls, n_obs, derive=No
             nxt = (last + change) if scaler.delta else change
             controls = future_controls[:, h] if derive is None else derive.torch(nxt, future_controls[:, h])
             tokens = torch.cat([tokens, torch.cat([nxt, controls], dim=1)[:, None]], dim=1)
+    if baseline is not None:
+        return torch.stack(means, dim=1), torch.stack(log_vars, dim=1), torch.stack(kphys, dim=1)
     return torch.stack(means, dim=1), torch.stack(log_vars, dim=1)
 
 
-def window_unroll(net, scalers, past, future_controls, n_step, derive=None):
+def window_unroll(net, scalers, past, future_controls, n_step, derive=None, baseline=None):
     """Roll a window model out from ``past`` (B, W, n_ctrl + n_obs), unscaled rows with the controls first, under
     ``future_controls`` (B, H, n_ctrl), unscaled. Returns the standardised predictions (B, H+1, n_targets): at horizon
-    h the step targets of step t0-1+h and the observables of step t0+h."""
+    h the step targets of step t0-1+h and the observables of step t0+h. With ``baseline`` also k_phys (B, H+1) of
+    each step's row."""
     import torch
 
     device = past.device
     p_mean, p_std = _t(scalers.past.mean, device), _t(scalers.past.std, device)
     t_mean, t_std = _t(scalers.target_mean, device), _t(scalers.target_std, device)
     empty = torch.zeros(past.shape[0], 0, 0, device=device)
-    outputs = []
+    outputs, kphys = [], []
+    n_ctrl = future_controls.shape[-1]
     for h in range(future_controls.shape[1] + 1):
+        if baseline is not None:
+            kphys.append(baseline.torch(past[:, -1, :n_ctrl]))
         out = net((past - p_mean) / p_std, empty)[:, 0]
         outputs.append(out)
         if h < future_controls.shape[1]:
@@ -67,6 +76,8 @@ def window_unroll(net, scalers, past, future_controls, n_step, derive=None):
             controls = future_controls[:, h] if derive is None else derive.torch(observed, future_controls[:, h])
             row = torch.cat([controls, observed], dim=1)
             past = torch.cat([past[:, 1:], row[:, None]], dim=1)
+    if baseline is not None:
+        return torch.stack(outputs, dim=1), torch.stack(kphys, dim=1)
     return torch.stack(outputs, dim=1)
 
 

@@ -12,6 +12,28 @@ data:
     T1_smooth_load_follow: heldout_forks
     T2_threshold_mid_approach: heldout_forks
     RW1b_other_walk: heldout_forks
+    # single-control forks (design_decorr.py, 2026-12-08): two of each move type and one two-control fork held out
+    C_A400_120_power_up: heldout_forks
+    C_A400_130_rods_out: heldout_forks
+    C_A400_140_power_jump_up: heldout_forks
+    C_A400_160_fuel_up: heldout_forks
+    C_A400_180_rods_jump_out: heldout_forks
+    C_A400_180_fuel_jump_up: heldout_forks
+    C_A400_230_power_down: heldout_forks
+    C_A400_240_power_jump_down: heldout_forks
+    C_A400_250_rods_in: heldout_forks
+    C_A400_260_rods_jump_in: heldout_forks
+    C_A1P_70_power_jump_up: heldout_forks
+    C_A1P_80_rods_out: heldout_forks
+    C_A1P_90_power_up: heldout_forks
+    C_A1P_280_rods_in: heldout_forks
+    C_A1P_300_power_jump_down: heldout_forks
+    C_A1P_320_rods_jump_in: heldout_forks
+    C_A1P_340_power_down: heldout_forks
+    C_RW1_40_rods_jump_out: heldout_forks
+    C_RW1_70_fuel_up: heldout_forks
+    C_RW1_90_fuel_jump_up: heldout_forks
+    C_R04_110_combo_fuel_up_rods_in: heldout_forks
     R04c_threshold_mid_approach: validation_forks
     ST_stepped: validation_forks
     W3_walk_fork: validation_forks

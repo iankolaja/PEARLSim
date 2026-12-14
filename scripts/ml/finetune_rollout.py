@@ -243,8 +243,11 @@ def main(argv=None):
                                 derive=derive, baseline=baseline)
     rows_, pooled = summarise(errors, horizons)
     keep = {n: v for n, v in rows_.items() if n != "X_fuel_surge"}
-    weight = sum(v["n_starts"] for v in keep.values()) or 1
-    without = [sum(v["model"][i] * v["n_starts"] for v in keep.values()) / weight for i in range(len(horizons))]
+    without = []
+    for i in range(len(horizons)):  # a sequence too short for a horizon has no error there (None): leave it out
+        have = [v for v in keep.values() if v["model"][i] is not None]
+        weight = sum(v["n_starts"] for v in have) or 1
+        without.append(sum(v["model"][i] * v["n_starts"] for v in have) / weight)
     with open(os.path.join(args.out, "evaluation_test.json"), "w") as f:
         json.dump({"split": "test", "horizons": horizons, "per_sequence": rows_, "pooled": pooled,
                    "without_X_fuel_surge": without, "train_mean_k": train_mean}, f, indent=1)
